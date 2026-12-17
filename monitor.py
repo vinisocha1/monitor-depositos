@@ -17,6 +17,7 @@ Não altera nada nas caixas de e-mail: só lê (BODY.PEEK, abre em modo somente 
 """
 import email
 import hashlib
+import html
 import imaplib
 import json
 import os
@@ -69,6 +70,23 @@ BANKISH = [
 ]
 
 AMOUNT_RE = re.compile(r"(?:US\$|R\$|\$)\s?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?")
+
+# Tipo da transferência (o primeiro que aparecer no assunto/texto)
+TYPES = [
+    (r"\bzelle\b", "Zelle"), (r"\bwire\b|\bswift\b", "Wire"), (r"\bach\b|direct deposit", "ACH"),
+    (r"\bpix\b", "Pix"), (r"\bted\b", "TED"), (r"\bdoc\b", "DOC"),
+    (r"mobile deposit|\bcheck\b|\bcheque\b", "Cheque"), (r"\bboleto\b", "Boleto"),
+    (r"paypal", "PayPal"), (r"\bwise\b", "Wise"),
+]
+# Como achar quem enviou o dinheiro (assunto primeiro, depois o texto)
+SENDER_PATTERNS = [
+    r"(?:notification\s*-\s*)?(.+?)\s+(?:has\s+)?sent you\s+(?:US\$|\$|money|a payment)",
+    r"received\s+(?:US)?\$\s?[\d,.]+\s+from\s+(.+?)(?:\s+via\b|\s+in\s?to\b|\s+on\b|[.;]|$)",
+    r"(?:payment|deposit|transfer|wire|money)\s+from\s+(.+?)(?:\s+via\b|\s+in\s?to\b|\s+on\b|\s+for\b|[.;]|$)",
+    r"(?:originator|sender|remitter|ordering customer|from)\s*(?:name)?\s*:\s*(.+?)(?:\s{2,}|\s+[A-Z][a-z]+\s*:|$)",
+    r"\b(?:sender|originator|from)\s*:?\s+((?-i:[A-Z][A-Za-z0-9&.,'/ -]{2,60}?))(?=\s+(?:Amount|Memo|Date|Sent|Deposited|Account|Reference|Transaction|Status|Valor)\b|\s+\$|\s{2,}|$)",
+    r"(?:recebeu|recebido)[^.]{0,40}?\bde\s+(.+?)(?:\s+via\b|\s+no\b|\s+em\b|[.;]|$)",
+]
 
 HELP = (
     "🤖 Comandos (respondo em até ~5 min):\n"
@@ -160,6 +178,43 @@ def fmt_money(cur, value):
     return f"${value:,.2f}"
 
 
+def detect_type(subject, body):
+    text = f"{subject} {body[:1500]}"
+    for pat, name in TYPES:
+        if re.search(pat, text, re.I):
+            return name
+    return "Depósito"
+
+
+def detect_sender(subject, body):
+    for source in (subject, body[:1500]):
+        for pat in SENDER_PATTERNS:
+            m = re.search(pat, source, re.I)
+            if m:
+                name = re.sub(r"\s+", " ", m.group(1)).strip(" -:,.")
+                name = re.sub(r"^(?:you|voc[eê])\b.*", "", name, flags=re.I)
+                if 2 <= len(name) <= 70 and not re.search(r"https?://|@", name):
+                    return name
+    return ""
+
+
+def short_account(address):
+    return address[:-len("@gmail.com")] if address.lower().endswith("@gmail.com") else address
+
+
+def clean_bank(name):
+    name = re.sub(r"\s*(alerts?|notifications?|no-?reply|online banking)\s*$", "", name, flags=re.I)
+    return name.strip() or "Banco"
+
+
+def fmt_deposit(d, with_date=True):
+    """Formato: data/hora | tipo | valor  /  remetente  /  banco · conta"""
+    e = html.escape
+    head = " | ".join(x for x in [d["when"] if with_date else "", d["type"], f"<b>{e(d['amount_fmt'])}</b>"] if x)
+    lines = [head, f"👤 {e(d['sender'] or '—')}", f"🏦 {e(d['bank'])} · {e(short_account(d['account']))}"]
+    return "\n".join(lines)
+
+
 def load_accounts():
     raw = os.environ["ACCOUNTS"]
     raw = re.sub(r",\s*\]\s*$", "]", raw.strip())  # tolera vírgula sobrando no fim da lista
@@ -247,12 +302,16 @@ def find_deposits(conn, address, since):
                                     + re.escape(amount_txt), f"{subject} {body}", re.I):
             amount_txt = "acima de " + amount_txt  # ex.: "large deposit" sem valor exato
         name, addr = parseaddr(sender)
+        cur, val = amount_value(amount_txt)
         found.append({
             "key": key_for(address, h),
             "account": address,
-            "bank": name or addr,
+            "bank": clean_bank(name or addr.split("@")[-1]),
             "subject": subject,
             "amount": amount_txt,
+            "amount_fmt": fmt_money(cur, val) if cur else (amount_txt or "valor ?"),
+            "type": detect_type(subject, body),
+            "sender": detect_sender(subject, body),
             "dt": when,
             "when": when.strftime("%d/%m %H:%M") if when else "",
         })
@@ -300,14 +359,25 @@ def tg_api(method, params):
         return json.loads(r.read().decode())
 
 
-def telegram(text):
+def telegram(text, html_mode=False):
     token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat:
         print(text)
         return
-    for i in range(0, len(text), 3900):  # limite do Telegram é ~4096 caracteres por mensagem
-        tg_api("sendMessage", {"chat_id": chat, "text": text[i:i + 3900],
-                               "disable_web_page_preview": "true"})
+    # divide em blocos (limite do Telegram ~4096), cortando entre parágrafos
+    chunks, cur = [], ""
+    for part in text.split("\n\n"):
+        if cur and len(cur) + len(part) + 2 > 3800:
+            chunks.append(cur)
+            cur = part
+        else:
+            cur = f"{cur}\n\n{part}" if cur else part
+    chunks.append(cur)
+    for c in chunks:
+        params = {"chat_id": chat, "text": c, "disable_web_page_preview": "true"}
+        if html_mode:
+            params["parse_mode"] = "HTML"
+        tg_api("sendMessage", params)
 
 
 def pending_commands(state):
@@ -335,6 +405,12 @@ def pending_commands(state):
         text = (msg.get("text") or "").strip()
         if text:
             cmds.append(text)
+    if updates:
+        # confirma no próprio Telegram que já lemos, para nunca responder a mesma mensagem 2x
+        try:
+            tg_api("getUpdates", {"offset": state["_tg_offset"], "timeout": 0})
+        except Exception:
+            pass
     return cmds
 
 
@@ -345,21 +421,22 @@ def deposits_report(accounts, title, start, end=None):
     if end:
         deps = [d for d in deps if not d["dt"] or d["dt"] < end]
     deps.sort(key=lambda d: d["dt"] or datetime.min.replace(tzinfo=BRT))
+    e = html.escape
     if not deps:
-        text = f"📊 {title}: nenhum depósito encontrado."
+        text = f"📊 <b>{e(title)}</b>: nenhum depósito encontrado."
     else:
         totals = {}
-        lines = [f"📊 {title}: {len(deps)} depósito(s)"]
+        blocks = [f"📊 <b>{e(title)}</b> — {len(deps)} depósito(s)"]
         for d in deps:
-            lines.append(f"• {d['when']} — {d['amount'] or '?'} — {d['bank']}\n   {d['subject']}\n   📧 {d['account']}")
+            blocks.append(fmt_deposit(d))
             cur, val = amount_value(d["amount"])
             if cur:
                 totals[cur] = totals.get(cur, 0) + val
         if totals:
-            lines.append("💰 Total: " + "  |  ".join(fmt_money(c, v) for c, v in totals.items()))
-        text = "\n".join(lines)
+            blocks.append("💰 <b>Total: " + "  |  ".join(fmt_money(c, v) for c, v in totals.items()) + "</b>")
+        text = "\n\n".join(blocks)
     if errors:
-        text += "\n⚠️ Não consegui ler: " + ", ".join(e.split(":")[0] for e in errors)
+        text += "\n\n⚠️ Não consegui ler: " + e(", ".join(x.split(":")[0] for x in errors))
     return text
 
 
@@ -367,16 +444,18 @@ def search_report(accounts, term):
     since = datetime.now(BRT) - timedelta(days=30)
     hits, errors = run_on_accounts(accounts, lambda c, a: search_term(c, a, term, since))
     hits.sort(key=lambda h: h["dt"] or datetime.min.replace(tzinfo=BRT), reverse=True)
+    e = html.escape
     if not hits:
-        text = f"🔎 Nada com \"{term}\" nos últimos 30 dias."
+        text = f"🔎 Nada com \"{e(term)}\" nos últimos 30 dias."
     else:
-        lines = [f"🔎 \"{term}\": {len(hits)} e-mail(s) em 30 dias" + (" — mostrando os 15 mais recentes" if len(hits) > 15 else "")]
+        extra = " — mostrando os 15 mais recentes" if len(hits) > 15 else ""
+        blocks = [f"🔎 <b>{e(term)}</b> — {len(hits)} e-mail(s) em 30 dias{extra}"]
         for h in hits[:15]:
             when = h["dt"].strftime("%d/%m %H:%M") if h["dt"] else ""
-            lines.append(f"• {when} — {h['from']}\n   {h['subject']}\n   📧 {h['account']}")
-        text = "\n".join(lines)
+            blocks.append(f"{when} | {e(h['from'])}\n{e(h['subject'])}\n📧 {e(short_account(h['account']))}")
+        text = "\n\n".join(blocks)
     if errors:
-        text += "\n⚠️ Não consegui ler: " + ", ".join(e.split(":")[0] for e in errors)
+        text += "\n\n⚠️ Não consegui ler: " + e(", ".join(x.split(":")[0] for x in errors))
     return text
 
 
@@ -398,7 +477,7 @@ def handle_command(text, accounts):
         if len(term) < 2:
             return "Escreva o que buscar, ex.: buscar Mercury"
         return search_report(accounts, term)
-    return HELP
+    return html.escape(HELP)
 
 
 # ---------------------------------------------------------------- principal
@@ -411,7 +490,7 @@ def main():
     # 1) Responde comandos enviados ao bot
     for cmd in pending_commands(state):
         try:
-            telegram(handle_command(cmd, accounts))
+            telegram(handle_command(cmd, accounts), html_mode=True)
         except Exception as exc:
             print(f"ERRO comando {cmd!r}: {exc}", file=sys.stderr)
             telegram(f"⚠️ Não consegui responder \"{cmd}\". Tente de novo em alguns minutos.")
@@ -434,10 +513,7 @@ def main():
 
     new.sort(key=lambda d: d["dt"] or datetime.min.replace(tzinfo=BRT))
     for item in new:
-        lines = [f"💰 {item['amount'] or 'Depósito'} — {item['bank']}",
-                 item["subject"],
-                 f"📧 {item['account']}" + (f"  🕒 {item['when']}" if item["when"] else "")]
-        telegram("\n".join(lines))
+        telegram("💰 <b>Novo depósito</b>\n" + fmt_deposit(item), html_mode=True)
 
     if errors and os.getenv("NOTIFY_ERRORS", "1") == "1":
         # Avisa erro de login no máximo 1x por dia por conta
