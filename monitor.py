@@ -69,7 +69,7 @@ BANKISH = [
     r"btg", r"xp", r"mercadopago", r"pagbank", r"pagseguro", r"stone", r"alerts?@", r"notif",
 ]
 
-AMOUNT_RE = re.compile(r"(?:US\$|R\$|\$)\s?\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})?")
+AMOUNT_RE = re.compile(r"(?:US\$|R\$|\$)\s?(?:\d{1,3}(?:[.,]\d{3})+|\d+)(?:[.,]\d{2})?")
 
 # Tipo da transferência (o primeiro que aparecer no assunto/texto)
 TYPES = [
@@ -116,10 +116,10 @@ def any_match(patterns, text):
 
 def body_text(msg, limit=4000):
     parts = msg.walk() if msg.is_multipart() else [msg]
-    html = ""
+    html_txt = ""
     for part in parts:
         ctype = part.get_content_type()
-        if ctype not in ("text/plain", "text/html"):
+        if ctype not in ("text/plain", "text/html") or part.get_filename():
             continue
         try:
             payload = part.get_payload(decode=True) or b""
@@ -127,13 +127,16 @@ def body_text(msg, limit=4000):
         except Exception:
             continue
         if ctype == "text/plain" and text.strip():
-            return re.sub(r"\s+", " ", text)[:limit]
-        html = html or text
-    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+            return text[:limit]
+        html_txt = html_txt or text
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html_txt, flags=re.S | re.I)
+    text = re.sub(r"<br\s*/?>|</p>|</div>|</tr>|</td>|</h\d>", "\n", text, flags=re.I)
     text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"&nbsp;|&#160;", " ", text)
-    text = re.sub(r"&#39;", "'", text)
-    return re.sub(r"\s+", " ", text)[:limit]
+    for a, b in (("&nbsp;", " "), ("&#160;", " "), ("&#39;", "'"), ("&quot;", '"'), ("&amp;", "&"), ("&reg;", "®")):
+        text = text.replace(a, b)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    return text[:limit]
 
 
 def is_deposit(sender, subject, body):
@@ -145,7 +148,8 @@ def is_deposit(sender, subject, body):
     if any_match(INCOMING, head):
         return True
     # Só olha o corpo se o assunto for neutro (ex.: "Notification")
-    return any_match(INCOMING, body[:600]) and not any_match(OUTGOING, body[:600])
+    b = re.sub(r"\s+", " ", body)[:600]
+    return any_match(INCOMING, b) and not any_match(OUTGOING, b)
 
 
 def parse_date(value):
@@ -179,7 +183,11 @@ def fmt_money(cur, value):
 
 
 def detect_type(subject, body):
-    text = f"{subject} {body[:1500]}"
+    text = f"{subject} {re.sub(chr(92)+'s+', ' ', body)[:800]}"  # só o começo: rodapés falam de outros serviços
+    # 1º: frase explícita, ex.: "via ACH", "via domestic wire"
+    m = re.search(r"\bvia\s+(?:domestic\s+|international\s+|incoming\s+)?(zelle|wire|ach|pix|ted)\b", text, re.I)
+    if m:
+        return {"zelle": "Zelle", "wire": "Wire", "ach": "ACH", "pix": "Pix", "ted": "TED"}[m.group(1).lower()]
     for pat, name in TYPES:
         if re.search(pat, text, re.I):
             return name
@@ -187,14 +195,20 @@ def detect_type(subject, body):
 
 
 def detect_sender(subject, body):
-    for source in (subject, body[:1500]):
+    # 1º o assunto, depois cada linha do e-mail (nomes ficam em linhas curtas), por fim o texto corrido
+    lines = [l.strip() for l in (body or "").splitlines() if l.strip()][:80]
+    for source in [subject] + lines + [re.sub(r"\s+", " ", body or "")[:1500]]:
         for pat in SENDER_PATTERNS:
             m = re.search(pat, source, re.I)
-            if m:
-                name = re.sub(r"\s+", " ", m.group(1)).strip(" -:,.")
-                name = re.sub(r"^(?:you|voc[eê])\b.*", "", name, flags=re.I)
-                if 2 <= len(name) <= 70 and not re.search(r"https?://|@", name):
-                    return name
+            if not m:
+                continue
+            name = re.sub(r"\s+", " ", m.group(1))
+            name = re.sub(r"\S*_\S*|®|™", " ", name)
+            name = re.sub(r"\b(?:zelle|payment|pagamento|from|de)\b", " ", name, flags=re.I)
+            name = re.sub(r"\s+", " ", name).strip(" -:,.")
+            name = re.sub(r"^(?:you|voc[eê])\b.*", "", name, flags=re.I)
+            if 2 <= len(name) <= 70 and not re.search(r"https?://|@", name):
+                return name
     return ""
 
 
